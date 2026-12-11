@@ -13,6 +13,7 @@ import logging
 import os
 import re
 from collections import defaultdict, deque
+from datetime import datetime, timedelta, timezone
 
 from aiohttp import ClientSession, ClientTimeout, web
 from aiogram import Bot, Dispatcher, F, Router
@@ -32,10 +33,11 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 ADMIN_ID = int(os.environ["ADMIN_ID"])
 BASE_URL = os.getenv("WEBHOOK_BASE") or os.getenv("RENDER_EXTERNAL_URL")  # Render o'zi beradi
 PORT = int(os.getenv("PORT", "10000"))
-GEMINI_KEY = os.getenv("GEMINI_API_KEY")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+GEMINI_KEY = re.sub(r"\s+", "", os.getenv("GEMINI_API_KEY", "")).strip("\"'") or None  # bo'sh joy/yangi qatorlarni olib tashlaydi
+GEMINI_MODEL = re.sub(r"\s+", "", os.getenv("GEMINI_MODEL", "")) or "gemini-3.5-flash-lite"
 
 WEBHOOK_PATH = "/webhook"
+TZ = timezone(timedelta(hours=5))  # Toshkent vaqti
 WEBHOOK_SECRET = hashlib.sha256(BOT_TOKEN.encode()).hexdigest()[:32]
 
 # ───────────── Kontent (o'zingizga moslab tahrirlang) ─────────────
@@ -119,10 +121,31 @@ async def start(message: Message, state: FSMContext, bot: Bot):
         "Men <b>Khusainov</b>ning shaxsiy botiman. Quyidagi menyudan tanlang 👇",
         reply_markup=MAIN_KB,
     )
-    if u.id != ADMIN_ID and u.id not in seen_users:
-        seen_users.add(u.id)
-        uname = f" @{u.username}" if u.username else ""
-        await bot.send_message(ADMIN_ID, f"🆕 Yangi foydalanuvchi: {html.escape(u.full_name)}{uname}\n🆔 ID: <code>{u.id}</code>")
+    if u.id != ADMIN_ID:
+        await notify_admin_start(bot, message)
+
+
+async def notify_admin_start(bot: Bot, message: Message):
+    """Har bir /start haqida adminga xabar yuboradi."""
+    u = message.from_user
+    is_new = u.id not in seen_users
+    seen_users.add(u.id)
+    title = "🆕 <b>Yangi obunachi!</b>" if is_new else "🔁 <b>Qayta /start bosdi</b>"
+    uname = f"@{u.username}" if u.username else "yo'q"
+    now = datetime.now(TZ).strftime("%d.%m.%Y %H:%M")
+    text = (
+        f"{title}\n\n"
+        f"👤 Ism: <a href=\"tg://user?id={u.id}\">{html.escape(u.full_name)}</a>\n"
+        f"🔗 Username: {uname}\n"
+        f"🆔 ID: <code>{u.id}</code>\n"
+        f"🌐 Til: {u.language_code or '—'}\n"
+        f"🕒 Vaqt: {now}\n\n"
+        "<i>Salom yozish uchun shu xabarga Reply qiling.</i>"
+    )
+    try:
+        await bot.send_message(ADMIN_ID, text)
+    except Exception:
+        logging.exception("Adminga /start xabari yuborilmadi")
 
 
 @router.message(F.text == BTN_BACK)
