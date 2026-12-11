@@ -8,6 +8,7 @@ Render'da webhook bilan ishlaydi, lokalda esa polling bilan.
 import asyncio
 import hashlib
 import html
+import json
 import logging
 import os
 import re
@@ -32,7 +33,7 @@ ADMIN_ID = int(os.environ["ADMIN_ID"])
 BASE_URL = os.getenv("WEBHOOK_BASE") or os.getenv("RENDER_EXTERNAL_URL")  # Render o'zi beradi
 PORT = int(os.getenv("PORT", "10000"))
 GEMINI_KEY = os.getenv("GEMINI_API_KEY")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 WEBHOOK_PATH = "/webhook"
 WEBHOOK_SECRET = hashlib.sha256(BOT_TOKEN.encode()).hexdigest()[:32]
@@ -212,19 +213,36 @@ async def relay_to_admin(message: Message, bot: Bot):
 
 # ───────────── AI rejimi ─────────────
 async def ask_gemini(user_id: int, text: str) -> str:
+    if http is None:
+        raise RuntimeError("HTTP sessiya ochilmagan (on_startup ishlamagan)")
     hist = ai_history[user_id]
     hist.append({"role": "user", "parts": [{"text": text}]})
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
     body = {"system_instruction": {"parts": [{"text": AI_SYSTEM_PROMPT}]}, "contents": list(hist)}
-    async with http.post(url, json=body, headers={"x-goog-api-key": GEMINI_KEY}) as r:
-        data = await r.json()
-        if r.status != 200:
-            logging.error("Gemini xato %s: %s", r.status, data)
-            hist.pop()
-            return "⚠️ AI hozir javob bera olmadi. Birozdan keyin urinib ko'ring yoki ✉️ Murojaat orqali yozing."
-    answer = "".join(p.get("text", "") for p in data["candidates"][0]["content"]["parts"]).strip()
+    try:
+        async with http.post(url, json=body, headers={"x-goog-api-key": GEMINI_KEY.strip()}) as r:
+            status, raw = r.status, await r.text()
+    except Exception as e:
+        hist.pop()
+        raise RuntimeError(f"Gemini'ga ulanib bo'lmadi: {e!r}") from e
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        data = {}
+    if status != 200:
+        hist.pop()
+        msg = (data.get("error") or {}).get("message") or raw[:300]
+        raise RuntimeError(f"Gemini {status}: {msg}")
+    cands = data.get("candidates") or []
+    parts = ((cands[0].get("content") or {}).get("parts") or []) if cands else []
+    answer = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+    if not answer:
+        hist.pop()
+        reason = (cands[0].get("finishReason") if cands else None) or \
+                 (data.get("promptFeedback") or {}).get("blockReason") or "noma'lum"
+        raise RuntimeError(f"Gemini bo'sh javob qaytardi (sabab: {reason})")
     hist.append({"role": "model", "parts": [{"text": answer}]})
-    return answer or "🤔 Javob topa olmadim, savolni boshqacha yozib ko'ring."
+    return answer
 
 
 @router.message(Mode.ai, F.text)
@@ -232,9 +250,12 @@ async def ai_chat(message: Message, bot: Bot):
     await bot.send_chat_action(message.chat.id, ChatAction.TYPING)
     try:
         answer = await ask_gemini(message.from_user.id, message.text)
-    except Exception:
+    except Exception as e:
         logging.exception("AI xatosi")
-        answer = "⚠️ Xatolik yuz berdi. Qaytadan urinib ko'ring."
+        if message.from_user.id == ADMIN_ID:
+            answer = f"⚠️ AI xatosi (bu faqat sizga ko'rinadi):\n{e}"
+        else:
+            answer = "⚠️ AI hozir javob bera olmadi. Birozdan keyin urinib ko'ring yoki ✉️ Murojaat orqali yozing."
     for i in range(0, len(answer), 4000):
         await message.answer(answer[i:i + 4000], parse_mode=None)
 
